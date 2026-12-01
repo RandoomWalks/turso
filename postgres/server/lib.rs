@@ -893,22 +893,25 @@ fn execute_query(
 
     // A schema change committed after prepare re-prepares the statement on
     // its first step. If its result columns changed, the rows no longer match
-    // the description, so fail as PostgreSQL does before sending any of them.
+    // the description, so fail as PostgreSQL does, even when there are no rows.
     let first_row = stmt
         .run_one_step_blocking(|| Ok(()), || Ok(()))
         .map_err(pg_error)?
         .is_some();
-    let result = if !first_row {
-        Ok(())
-    } else if !same_result_columns(stmt, &header, &text_types) {
-        stop_statement(stmt)?;
+    if !same_result_columns(stmt, &header, &text_types) {
+        if first_row {
+            stop_statement(stmt)?;
+        }
         return Err(wire_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             "cached plan must not change result type".to_string(),
         ));
-    } else {
+    }
+    let result = if first_row {
         encode_row(stmt.row().expect("row should be present"))
             .and_then(|()| stmt.run_with_row_callback(&mut encode_row))
+    } else {
+        Ok(())
     };
     if encode_failed {
         stop_statement(stmt)?;
@@ -1378,6 +1381,17 @@ mod tests {
             "UPDATE t SET y = 'abc'",
         ]) else {
             panic!("text rows under an int4 description");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+
+    /// The table is empty, so the re-prepared query returns no rows.
+    #[test]
+    fn column_added_between_prepare_and_run_without_rows() {
+        let Err(error) =
+            select_after_schema_change(&["DELETE FROM t", "ALTER TABLE t ADD COLUMN z int"])
+        else {
+            panic!("no rows under the old description after ADD COLUMN");
         };
         assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
     }
