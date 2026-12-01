@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::num::NonZero;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 use async_trait::async_trait;
@@ -409,7 +409,7 @@ where
 
 #[async_trait]
 impl ExtendedQueryHandler for TursoPgHandler {
-    type Statement = String;
+    type Statement = ParsedStatement;
     type QueryParser = TimedQueryParser;
 
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
@@ -490,7 +490,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let conn = &self.conn;
-        let query = &portal.statement.statement;
+        let query = &portal.statement.statement.sql;
         if has_no_statements(query)? {
             return Ok(Response::EmptyQuery);
         }
@@ -506,6 +506,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
                 .map(|response| with_transaction_state(conn, response));
         }
 
+        portal.statement.statement.check_result_columns(&stmt)?;
         let header = Arc::new(build_field_info(&stmt, &portal.result_column_format)?);
         execute_query(&mut stmt, header)
     }
@@ -519,10 +520,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let conn = &self.conn;
-        if has_no_statements(&target.statement)? {
+        if has_no_statements(&target.statement.sql)? {
             return Ok(DescribeStatementResponse::new(vec![], vec![]));
         }
-        let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
+        let stmt = conn.prepare(&target.statement.sql).map_err(pg_error)?;
+        target.statement.check_result_columns(&stmt)?;
 
         // FIXME(pg-catalog): This describes a parameter with no declared type as text, where PostgreSQL gives the type its context requires. A typed expression tree replaces this.
         let param_types: Vec<Type> = target
@@ -544,12 +546,13 @@ impl ExtendedQueryHandler for TursoPgHandler {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let conn = &self.conn;
-        if has_no_statements(&portal.statement.statement)? {
+        if has_no_statements(&portal.statement.statement.sql)? {
             return Ok(DescribePortalResponse::new(vec![]));
         }
         let stmt = conn
-            .prepare(&portal.statement.statement)
+            .prepare(&portal.statement.statement.sql)
             .map_err(pg_error)?;
+        portal.statement.statement.check_result_columns(&stmt)?;
 
         let fields = describe_fields(&stmt, &portal.result_column_format)?;
         Ok(DescribePortalResponse::new(fields))
@@ -619,6 +622,32 @@ impl Drop for CommandTimesGuard<'_> {
     }
 }
 
+/// The text of a statement from a Parse message, and the result columns it
+/// had when it was first described or run. PostgreSQL fixes a prepared
+/// statement's result columns at Parse and fails a later Describe or Execute
+/// whose columns differ, so a client never reads rows of another shape than
+/// the one it was told.
+#[derive(Clone)]
+pub(crate) struct ParsedStatement {
+    sql: String,
+    result_columns: Arc<OnceLock<Vec<ResultColumn>>>,
+}
+
+impl ParsedStatement {
+    /// Fails with 0A000 when `stmt`, prepared again from this statement's
+    /// text, has other result columns than it had the first time.
+    fn check_result_columns(&self, stmt: &turso_pg::Statement) -> PgWireResult<()> {
+        if stmt.result_kind() != StatementResultKind::Rows {
+            return Ok(());
+        }
+        let columns = result_columns(stmt);
+        if *self.result_columns.get_or_init(|| columns.clone()) != columns {
+            return Err(result_type_changed());
+        }
+        Ok(())
+    }
+}
+
 /// Keeps the text of a statement as it is, and starts the implicit
 /// transaction at the Parse message when it is the first message since Sync.
 struct TimedQueryParser {
@@ -627,7 +656,7 @@ struct TimedQueryParser {
 
 #[async_trait]
 impl QueryParser for TimedQueryParser {
-    type Statement = String;
+    type Statement = ParsedStatement;
 
     async fn parse_sql<C>(
         &self,
@@ -639,7 +668,10 @@ impl QueryParser for TimedQueryParser {
         C: ClientInfo + Unpin + Send + Sync,
     {
         self.message_times.extended_message_received();
-        Ok(sql.to_owned())
+        Ok(ParsedStatement {
+            sql: sql.to_owned(),
+            result_columns: Arc::default(),
+        })
     }
 }
 
@@ -902,10 +934,7 @@ fn execute_query(
         if first_row {
             stop_statement(stmt)?;
         }
-        return Err(wire_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "cached plan must not change result type".to_string(),
-        ));
+        return Err(result_type_changed());
     }
     let result = if first_row {
         encode_row(stmt.row().expect("row should be present"))
@@ -929,11 +958,41 @@ fn same_result_columns(
     header: &[FieldInfo],
     text_types: &[turso_pg::TextType],
 ) -> bool {
-    stmt.num_columns() == header.len()
-        && (0..stmt.num_columns()).all(|i| {
-            resolve_pg_type_for_column(stmt, i) == *header[i].datatype()
-                && turso_pg::TextType::of_column(stmt, i) == text_types[i]
+    result_columns(stmt)
+        .into_iter()
+        .eq(header.iter().zip(text_types).map(|(field, text_type)| {
+            (
+                field.name().to_owned(),
+                field.datatype().clone(),
+                *text_type,
+            )
+        }))
+}
+
+/// The name, type and text type of a result column.
+type ResultColumn = (String, Type, turso_pg::TextType);
+
+/// The result columns of `stmt`, compared as PostgreSQL compares a prepared
+/// statement's result columns: by name and type.
+fn result_columns(stmt: &turso_pg::Statement) -> Vec<ResultColumn> {
+    (0..stmt.num_columns())
+        .map(|i| {
+            (
+                stmt.get_column_name(i).into_owned(),
+                resolve_pg_type_for_column(stmt, i),
+                turso_pg::TextType::of_column(stmt, i),
+            )
         })
+        .collect()
+}
+
+/// The error PostgreSQL gives when a prepared statement's result columns
+/// changed after it was prepared.
+fn result_type_changed() -> PgWireError {
+    wire_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "cached plan must not change result type".to_string(),
+    )
 }
 
 /// Stops `stmt` after a row it returned could not be sent, and rolls back the
@@ -1005,9 +1064,9 @@ fn wire_transaction_status(conn: &PgConnection) -> TransactionStatus {
 /// The bytecode compiler may allocate internal parameter indices in a different
 /// order than the $N numbering (e.g. if $2 appears before $1 in the SQL), so we
 /// look up each parameter's internal index by name.
-fn bind_portal_parameters(
+fn bind_portal_parameters<S: Clone>(
     stmt: &mut turso_pg::Statement,
-    portal: &Portal<String>,
+    portal: &Portal<S>,
 ) -> PgWireResult<()> {
     let binary = binary_formats(
         &portal.parameter_format,
@@ -2210,6 +2269,52 @@ mod tests {
         };
         assert_eq!(fields[&b'C'], SQLSTATE_FEATURE_NOT_SUPPORTED);
         assert_eq!(*got, status, "{events:?}");
+    }
+
+    /// Parses `SELECT * FROM t` as s1 on t(x int, y int), describes it, runs
+    /// `ddl`, then executes s1. PostgreSQL fixes s1's result columns at Parse.
+    fn execute_after_schema_change(ddl: &str) -> Vec<BackendEvent> {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE t(x int, y int)").unwrap();
+        client.simple_query("INSERT INTO t VALUES (1, 2)").unwrap();
+        client
+            .write_message(b'P', b"s1\0SELECT * FROM t\0\0\0")
+            .unwrap();
+        client.write_message(b'D', b"Ss1\0").unwrap();
+        sync_and_read(&mut client);
+        client.simple_query(ddl).unwrap();
+        client.write_message(b'B', b"\0s1\0\0\0\0\0\0\0").unwrap();
+        client.write_message(b'E', b"\0\0\0\0\0").unwrap();
+        sync_and_read(&mut client)
+    }
+
+    #[test]
+    fn execute_after_result_columns_changed_fails() {
+        for ddl in [
+            "ALTER TABLE t ADD COLUMN z int",
+            "ALTER TABLE t DROP COLUMN y",
+            "ALTER TABLE t DROP COLUMN y; ALTER TABLE t ADD COLUMN y text",
+            "ALTER TABLE t RENAME COLUMN y TO w",
+        ] {
+            let events = execute_after_schema_change(ddl);
+            assert_eq!(
+                error_sqlstate(&events),
+                Some(SQLSTATE_FEATURE_NOT_SUPPORTED),
+                "{ddl}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_after_unrelated_schema_change_runs() {
+        for ddl in ["CREATE TABLE u(a int)", "CREATE INDEX i ON t(y)"] {
+            let events = execute_after_schema_change(ddl);
+            assert_eq!(
+                data_rows(&events),
+                [[Some("1".to_owned()), Some("2".to_owned())]],
+                "{ddl}"
+            );
+        }
     }
 
     fn assert_row_count(client: &mut PgConn, table: &str, count: &str) {
